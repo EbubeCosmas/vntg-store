@@ -72,15 +72,16 @@ const TIKTOK_URL = 'https://' + 'www.tiktok.com/@vntgluxury?_r=1&_t=ZS-9CUe6Rq2U
 
 const DEFAULT_PIN = '2026';
 
-// Paste your Firebase project credentials here so ALL visitors automatically
+// Pre-configured Firebase project credentials so ALL visitors automatically
 // pull live products, prices, stock statuses, and uploaded photos from Cloud.
-// Leave empty strings for safe out-of-the-box local IndexedDB mode.
 const DEFAULT_FIREBASE_CONFIG = {
-  apiKey: '',
-  authDomain: '',
-  projectId: '',
-  storageBucket: '',
-  appId: '',
+  apiKey: "AIzaSyAsgFg5dXL5J1RqSycDPYQpoj5HwrEi8iY",
+  authDomain: "vntg-store.firebaseapp.com",
+  projectId: "vntg-store",
+  storageBucket: "vntg-store.firebasestorage.app",
+  messagingSenderId: "505613351779",
+  appId: "1:505613351779:web:cc167c5b107798bd9ef156",
+  measurementId: "G-9KPGETDPNT",
 };
 
 const ABOUT_PARAGRAPHS = [
@@ -862,10 +863,16 @@ const firebaseStorageRest = {
 
     const res = await fetch(uploadUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'image/jpeg' },
+      headers: { 'Content-Type': (blob && blob.type) || 'image/jpeg' },
       body: blob,
     });
     if (!res.ok) {
+      if (res.status === 403) {
+        throw new Error('Permission denied (HTTP 403) — check Firebase Storage Security Rules.');
+      }
+      if (res.status === 404) {
+        throw new Error('Storage bucket not initialized yet (HTTP 404) — enable Storage in Firebase Console.');
+      }
       throw new Error(
         `Storage upload failed (HTTP ${res.status}). Check Firebase Storage Rules or Bucket Name.`
       );
@@ -873,10 +880,11 @@ const firebaseStorageRest = {
     const data = await res.json();
     const token = data && data.downloadTokens ? String(data.downloadTokens).split(',')[0] : '';
     const encodedName = encodeURIComponent((data && data.name) || objectPath);
+    const outBucket = encodeURIComponent((data && data.bucket) || bucket);
     return (
       'https://' +
       'firebasestorage.googleapis.com/v0/b/' +
-      encodeURIComponent(bucket) +
+      outBucket +
       '/o/' +
       encodedName +
       '?alt=media' +
@@ -902,11 +910,19 @@ const firestoreRest = {
     if (!config || !String(config.projectId || '').trim()) {
       throw new Error('Missing Firebase Project ID.');
     }
+    const payloadString = JSON.stringify(data);
+    // Keep Firestore document safely under the 1 MiB limit
+    if (payloadString.length > 900 * 1024) {
+      throw new Error(
+        'Catalog payload exceeds 900 KB. Upload photos to Firebase Storage instead of storing raw base64 images.'
+      );
+    }
     const url = this.buildUrl(config);
     const body = {
       fields: {
-        catalogJson: { stringValue: JSON.stringify(data) },
-        updatedAt: { stringValue: new Date().toISOString() },
+        payload: { stringValue: payloadString },
+        updatedAt: { timestampValue: new Date().toISOString() },
+        version: { integerValue: '1' },
       },
     };
     const res = await fetch(url, {
@@ -915,8 +931,15 @@ const firestoreRest = {
       body: JSON.stringify(body),
     });
     if (!res.ok) {
+      let detail = '';
+      try {
+        const errJson = await res.json();
+        detail = (errJson && errJson.error && errJson.error.message) || '';
+      } catch (e) {
+        // Ignore parse error
+      }
       throw new Error(
-        `Firestore save failed (HTTP ${res.status}). Check Firestore Rules or Project ID.`
+        `Firestore save failed (HTTP ${res.status})${detail ? `: ${detail}` : '. Check Firestore Rules or Project ID.'}`
       );
     }
     return true;
@@ -927,13 +950,21 @@ const firestoreRest = {
     const res = await fetch(url);
     if (res.status === 404) return null;
     if (!res.ok) {
+      let detail = '';
+      try {
+        const errJson = await res.json();
+        detail = (errJson && errJson.error && errJson.error.message) || '';
+      } catch (e) {
+        // Ignore parse error
+      }
       throw new Error(
-        `Firestore load failed (HTTP ${res.status}). Check Firestore Rules or Project ID.`
+        `Firestore load failed (HTTP ${res.status})${detail ? `: ${detail}` : '. Check Firestore Rules or Project ID.'}`
       );
     }
     const json = await res.json();
     const raw =
-      json && json.fields && json.fields.catalogJson && json.fields.catalogJson.stringValue;
+      (json && json.fields && json.fields.payload && json.fields.payload.stringValue) ||
+      (json && json.fields && json.fields.catalogJson && json.fields.catalogJson.stringValue);
     return raw ? JSON.parse(raw) : null;
   },
 };
@@ -1201,14 +1232,19 @@ const CatalogProvider = ({ children }) => {
 
   const uploadImage = useCallback(
     async (file) => {
-      const { blob, dataUrl } = await compressImageFile(file, 1200, 0.82);
+      const { blob, dataUrl } = await compressImageFile(file, 1400, 0.82);
       if (isCloudReady(cloudConfig) && String(cloudConfig.storageBucket || '').trim() && blob) {
-        const publicUrl = await firebaseStorageRest.uploadBlob(blob, file.name, cloudConfig);
-        return { url: publicUrl, source: 'cloud' };
+        try {
+          const publicUrl = await firebaseStorageRest.uploadBlob(blob, file.name, cloudConfig);
+          return { url: publicUrl, source: 'cloud' };
+        } catch (err) {
+          addToast(err.message || 'Cloud upload failed; saved locally for preview.', 'error');
+          return { url: dataUrl, source: 'local', error: err.message };
+        }
       }
       return { url: dataUrl, source: 'local' };
     },
-    [cloudConfig]
+    [cloudConfig, addToast]
   );
 
   const saveBanner = useCallback(
