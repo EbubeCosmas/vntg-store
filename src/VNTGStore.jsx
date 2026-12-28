@@ -1235,16 +1235,6 @@ const CatalogProvider = ({ children }) => {
   const uploadImage = useCallback(
     async (file) => {
       const { blob, dataUrl } = await compressImageFile(file, 1400, 0.82);
-      try {
-        const form = new FormData();
-        form.append('file', blob, `vntg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`);
-        form.append('upload_preset', 'vntg_store_unsigned');
-        const res = await fetch('https://api.cloudinary.com/v1_1/c93p2hnw/image/upload', { method: 'POST', body: form });
-        const data = await res.json();
-        if (data.secure_url && !data.existing) return { url: data.secure_url, source: 'cloud' };
-      } catch (e) {
-        // fall back to Firebase Storage below
-      }
       if (isCloudReady(cloudConfig) && String(cloudConfig.storageBucket || '').trim() && blob) {
         try {
           const publicUrl = await firebaseStorageRest.uploadBlob(blob, file.name, cloudConfig);
@@ -1616,7 +1606,7 @@ const ProductCard = ({ product, navigate, onQuickAdded }) => {
   const { currency, wishlist, toggleWishlist, addToCart } = useStore();
   const [hovered, setHovered] = useState(false);
 
-  const cover = (product.images && product.images[0]) || mkImg('');
+  const cover = (product.images && product.images[0]) || mkImg(PHOTOS.heroMan);
   const altFrame = (product.images && product.images[1]) || cover;
   const active = hovered ? altFrame : cover;
   const isSaved = wishlist.includes(product.id);
@@ -1930,7 +1920,7 @@ const CartDrawer = ({ open, onClose, navigate }) => {
           ) : (
             cart.map((item) => {
               const prod = products.find((p) => p.id === item.productId);
-              const img = prod && prod.images && prod.images[0] ? prod.images[0] : mkImg('');
+              const img = prod && prod.images && prod.images[0] ? prod.images[0] : mkImg(PHOTOS.heroMan);
               return (
                 <div key={item.key} className="flex gap-3.5 bg-white p-3 rounded-2xl border border-[#E7E1D5]">
                   <div className="w-20 h-24 rounded-xl overflow-hidden bg-[#121212] shrink-0">
@@ -2538,7 +2528,7 @@ const ProductDetailPage = ({ productId, navigate, onOpenCart }) => {
 
   if (!product) return null;
 
-  const activeImg = (product.images && product.images[imgIdx]) || mkImg('');
+  const activeImg = (product.images && product.images[imgIdx]) || mkImg(PHOTOS.heroMan);
   const isSoldOut = product.stockStatus === 'sold_out';
   const isSaved = wishlist.includes(product.id);
   const colName = (COLLECTION_MAP[product.collection] && COLLECTION_MAP[product.collection].name) || product.collection;
@@ -3055,7 +3045,7 @@ const PhotoEditorModal = () => {
     try {
       const res = await uploadImage(file);
       setUrl(res.url);
-      addToast(res.source === 'cloud' ? 'Uploaded to the cloud!' : 'Photo loaded locally.');
+      addToast(res.source === 'cloud' ? 'Uploaded to Firebase Storage!' : 'Photo loaded locally.');
     } catch (e) {
       setErrorMsg(e.message || 'Upload failed.');
     } finally {
@@ -3204,7 +3194,7 @@ const AdminPortalDrawer = () => {
       rating: 5.0,
       colors: mkColors(['Black']),
       sizes: ['S', 'M', 'L', 'XL', 'XXL'],
-      images: [],
+      images: [mkImg(PHOTOS.teeBlack)],
     });
   };
 
@@ -3251,9 +3241,9 @@ const AdminPortalDrawer = () => {
               </button>
               <div className="space-y-3">
                 {products.map((p) => {
-                  const cover = (p.images && p.images[0]) || mkImg('');
+                  const cover = (p.images && p.images[0]) || mkImg(PHOTOS.heroMan);
                   return (
-                    <div key={p.id} className="bg-[#1A1A1A] border border-white/15 rounded-2xl p-3 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3">
+                    <div key={p.id} className="bg-[#1A1A1A] border border-white/15 rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center gap-3">
                       <div className="flex items-center gap-3 flex-1 min-w-0">
                         <div className="w-14 h-16 rounded-lg overflow-hidden bg-black shrink-0">
                           <SafeImage src={cover.url} edits={cover.edits} alt={p.name} />
@@ -3299,19 +3289,10 @@ const AdminPortalDrawer = () => {
                         >
                           <Edit2 className="w-3.5 h-3.5" /> Photo
                         </button>
-                        <button type="button" onClick={() => setEditorTarget({ title: `Add Photo — ${p.name}`, url: '', onSave: (url, edits) => updateProductField(p.id, { images: [...(p.images || []).filter((im) => im.url !== url), mkImg(url, edits)] }, 'Photo added!') })} className="px-3 py-1.5 rounded-lg vntg-btn-gold text-xs font-bold">+ Add Photo</button>
-            <button type="button" onClick={() => window.confirm(`Delete ${p.name}?`) && deleteProduct(p.id)} className="p-2 rounded-lg border border-red-500/30 text-red-400">
+                        <button type="button" onClick={() => window.confirm(`Delete ${p.name}?`) && deleteProduct(p.id)} className="p-2 rounded-lg border border-red-500/30 text-red-400">
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
-          <div className="w-full flex gap-2 overflow-x-auto">
-            {(p.images || []).map((im, i) => (
-              <button key={i} type="button" title="Remove photo" onClick={() => window.confirm('Remove this photo?') && updateProductField(p.id, { images: p.images.filter((_, n) => n !== i) }, 'Photo removed.')} className="relative w-12 h-14 shrink-0 rounded-lg overflow-hidden">
-                <SafeImage src={im.url} edits={im.edits} alt={p.name} />
-                <span className="absolute top-0 right-0 bg-black/80 px-1 text-xs">×</span>
-              </button>
-            ))}
-          </div>
                     </div>
                   );
                 })}
