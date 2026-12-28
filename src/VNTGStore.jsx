@@ -70,7 +70,7 @@ const WHATSAPP_DISPLAY = '+234 913 794 5462';
 const TIKTOK_HANDLE = '@vntgluxury';
 const TIKTOK_URL = 'https://' + 'www.tiktok.com/@vntgluxury?_r=1&_t=ZS-9CUe6Rq2UHW';
 
-const DEFAULT_PIN = '2026';
+const DEFAULT_PIN = '849271';
 
 // Pre-configured Firebase project credentials so ALL visitors automatically
 // pull live products, prices, stock statuses, and uploaded photos from Cloud.
@@ -101,7 +101,8 @@ const STORAGE_KEYS = {
   CART: 'vntg_cart_v5',
   WISHLIST: 'vntg_wishlist_v5',
   CURRENCY: 'vntg_currency_v5',
-  PIN: 'vntg_admin_pin_v5',
+  PIN: 'vntg_admin_pin_v6',
+  LEGACY_PIN: 'vntg_admin_pin_v5',
   CLOUD: 'vntg_firebase_cfg_v5',
   FALLBACK_CATALOG: 'vntg_catalog_fallback_v5',
   FALLBACK_BANNERS: 'vntg_banners_fallback_v5',
@@ -248,9 +249,55 @@ const DEFAULT_BANNERS = {
   'collection.jackets': { label: 'Collection Cover — Jackets', url: PHOTOS.jacket1, edits: { ...DEFAULT_EDIT } },
 };
 
+const clampNum = (value, min, max, fallback) => {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+};
+
+const normalizeEdits = (edits = null) => {
+  const merged = { ...DEFAULT_EDIT, ...(edits || {}) };
+  return {
+    focalX: clampNum(merged.focalX, 0, 100, DEFAULT_EDIT.focalX),
+    focalY: clampNum(merged.focalY, 0, 100, DEFAULT_EDIT.focalY),
+    zoom: clampNum(merged.zoom, 1, 2.5, DEFAULT_EDIT.zoom),
+    rotate: (((Number(merged.rotate) || 0) % 360) + 360) % 360,
+    flipX: Boolean(merged.flipX),
+    brightness: clampNum(merged.brightness, 40, 160, DEFAULT_EDIT.brightness),
+    contrast: clampNum(merged.contrast, 40, 160, DEFAULT_EDIT.contrast),
+    saturate: clampNum(merged.saturate, 0, 200, DEFAULT_EDIT.saturate),
+    sepia: clampNum(merged.sepia, 0, 100, DEFAULT_EDIT.sepia),
+    grayscale: clampNum(merged.grayscale, 0, 100, DEFAULT_EDIT.grayscale),
+    preset: typeof merged.preset === 'string' ? merged.preset : 'original',
+  };
+};
+
+const normalizeProductEdits = (list) =>
+  Array.isArray(list)
+    ? list.map((p) => ({
+        ...p,
+        images: Array.isArray(p.images)
+          ? p.images.map((im) => ({ ...im, edits: normalizeEdits(im && im.edits) }))
+          : [],
+      }))
+    : [];
+
+const normalizeBannerEdits = (map) => {
+  const merged = { ...DEFAULT_BANNERS, ...(map && typeof map === 'object' ? map : {}) };
+  const out = {};
+  Object.keys(merged).forEach((k) => {
+    const entry = merged[k] || DEFAULT_BANNERS[k] || { label: k, url: '' };
+    out[k] = {
+      ...entry,
+      edits: normalizeEdits(entry.edits),
+    };
+  });
+  return out;
+};
+
 const mkImg = (url, edits = null) => ({
   url,
-  edits: edits ? { ...DEFAULT_EDIT, ...edits } : { ...DEFAULT_EDIT },
+  edits: normalizeEdits(edits),
 });
 
 const mkColors = (names) =>
@@ -592,7 +639,7 @@ function formatPrice(amountNgn, currency) {
 }
 
 function buildCssFilter(edits) {
-  const e = { ...DEFAULT_EDIT, ...(edits || {}) };
+  const e = normalizeEdits(edits);
   const parts = [
     `brightness(${e.brightness}%)`,
     `contrast(${e.contrast}%)`,
@@ -604,10 +651,10 @@ function buildCssFilter(edits) {
 }
 
 function buildImageTransform(edits) {
-  const e = { ...DEFAULT_EDIT, ...(edits || {}) };
+  const e = normalizeEdits(edits);
   const scaleX = e.flipX ? -e.zoom : e.zoom;
   const scaleY = e.zoom;
-  return `rotate(${e.rotate}deg) scale(${scaleX}, ${scaleY})`;
+  return `scale(${scaleX}, ${scaleY}) rotate(${e.rotate}deg)`;
 }
 
 const buildWhatsAppUrl = (text = '') =>
@@ -914,7 +961,7 @@ const firestoreRest = {
     // Keep Firestore document safely under the 1 MiB limit
     if (payloadString.length > 900 * 1024) {
       throw new Error(
-        'Catalog payload exceeds 900 KB. Re-upload any photos that were saved only on this device.'
+        'Catalog payload exceeds 900 KB. Upload photos to Firebase Storage instead of storing raw base64 images.'
       );
     }
     const url = this.buildUrl(config);
@@ -1157,39 +1204,56 @@ const CatalogProvider = ({ children }) => {
     return { ...DEFAULT_FIREBASE_CONFIG };
   });
   const [cloudStatus, setCloudStatus] = useState('local'); // local | syncing | connected | error
-  const [adminPin, setAdminPin] = useState(() =>
-    String(safeStorage.get(STORAGE_KEYS.PIN, DEFAULT_PIN) || DEFAULT_PIN)
-  );
+  const [adminPin, setAdminPin] = useState(() => {
+    safeStorage.remove(STORAGE_KEYS.LEGACY_PIN);
+    const stored = String(safeStorage.get(STORAGE_KEYS.PIN, '') || '').trim();
+    if (!stored || stored === '2026') return DEFAULT_PIN;
+    return stored;
+  });
   const [adminUnlocked, setAdminUnlocked] = useState(false);
   const [pinModalOpen, setPinModalOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [editorTarget, setEditorTarget] = useState(null);
 
-  // Hydrate from IndexedDB first, then live Firestore pull if configured
+  const productsRef = useRef(products);
+  const bannersRef = useRef(banners);
+  useEffect(() => { productsRef.current = products; }, [products]);
+  useEffect(() => { bannersRef.current = banners; }, [banners]);
+
+  // Hydrate from IndexedDB (falling back to localStorage), then live Firestore pull if configured
   useEffect(() => {
     let active = true;
     const hydrate = async () => {
-      const localCatalog = await localStoreDb.get('catalog');
-      const localBanners = await localStoreDb.get('banners');
+      let localCatalog = await localStoreDb.get('catalog');
+      let localBanners = await localStoreDb.get('banners');
+      if (!Array.isArray(localCatalog) || localCatalog.length === 0) {
+        localCatalog = safeStorage.get(STORAGE_KEYS.FALLBACK_CATALOG, null);
+      }
+      if (!localBanners || typeof localBanners !== 'object') {
+        localBanners = safeStorage.get(STORAGE_KEYS.FALLBACK_BANNERS, null);
+      }
       if (active && Array.isArray(localCatalog) && localCatalog.length > 0) {
-        setProducts(localCatalog);
+        setProducts(normalizeProductEdits(localCatalog));
       }
       if (active && localBanners && typeof localBanners === 'object') {
-        setBanners({ ...DEFAULT_BANNERS, ...localBanners });
+        setBanners(normalizeBannerEdits(localBanners));
       }
-      if (isCloudReady(cloudConfig) && !(await localStoreDb.get('unsynced'))) {
+      if (isCloudReady(cloudConfig)) {
         if (active) setCloudStatus('syncing');
         try {
           const remote = await firestoreRest.loadCatalog(cloudConfig);
           if (active && remote) {
             if (Array.isArray(remote.products) && remote.products.length > 0) {
-              setProducts(remote.products);
-              await localStoreDb.set('catalog', remote.products);
+              const normalized = normalizeProductEdits(remote.products);
+              setProducts(normalized);
+              await localStoreDb.set('catalog', normalized);
+              safeStorage.set(STORAGE_KEYS.FALLBACK_CATALOG, normalized);
             }
             if (remote.banners && typeof remote.banners === 'object') {
-              const merged = { ...DEFAULT_BANNERS, ...remote.banners };
+              const merged = normalizeBannerEdits(remote.banners);
               setBanners(merged);
               await localStoreDb.set('banners', merged);
+              safeStorage.set(STORAGE_KEYS.FALLBACK_BANNERS, merged);
             }
           }
           if (active) setCloudStatus('connected');
@@ -1206,19 +1270,21 @@ const CatalogProvider = ({ children }) => {
 
   const persistState = useCallback(
     async (nextProducts, nextBanners, successMessage = '') => {
-      setProducts(nextProducts);
-      setBanners(nextBanners);
-      await localStoreDb.set('catalog', nextProducts);
-      await localStoreDb.set('banners', nextBanners);
-      await localStoreDb.set('unsynced', isCloudReady(cloudConfig));
-      safeStorage.set(STORAGE_KEYS.FALLBACK_CATALOG, nextProducts);
-      safeStorage.set(STORAGE_KEYS.FALLBACK_BANNERS, nextBanners);
+      const normalizedProducts = normalizeProductEdits(nextProducts);
+      const normalizedBanners = normalizeBannerEdits(nextBanners);
+      productsRef.current = normalizedProducts;
+      bannersRef.current = normalizedBanners;
+      setProducts(normalizedProducts);
+      setBanners(normalizedBanners);
+      await localStoreDb.set('catalog', normalizedProducts);
+      await localStoreDb.set('banners', normalizedBanners);
+      safeStorage.set(STORAGE_KEYS.FALLBACK_CATALOG, normalizedProducts);
+      safeStorage.set(STORAGE_KEYS.FALLBACK_BANNERS, normalizedBanners);
 
       if (isCloudReady(cloudConfig)) {
         setCloudStatus('syncing');
         try {
-          await firestoreRest.saveCatalog({ products: nextProducts, banners: nextBanners }, cloudConfig);
-          await localStoreDb.set('unsynced', false);
+          await firestoreRest.saveCatalog({ products: normalizedProducts, banners: normalizedBanners }, cloudConfig);
           setCloudStatus('connected');
           if (successMessage) addToast(`${successMessage} (Synced to Cloud)`);
         } catch (err) {
@@ -1232,57 +1298,68 @@ const CatalogProvider = ({ children }) => {
     [cloudConfig, addToast]
   );
 
-  const uploadImage = useCallback(async (file) => {
-    const { blob } = await compressImageFile(file, 1400, 0.82);
-    const form = new FormData();
-    form.append('file', blob, `vntg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`);
-    form.append('upload_preset', 'vntg_store_unsigned');
-    const res = await fetch('https://api.cloudinary.com/v1_1/c93p2hnw/image/upload', { method: 'POST', body: form });
-    const data = await res.json().catch(() => ({}));
-    if (!data.secure_url || data.existing) {
-      const reason = data.existing ? 'it returned an older image' : data.error?.message || `HTTP ${res.status}`;
-      throw new Error(`Cloudinary upload failed: ${reason}`);
-    }
-    return { url: data.secure_url, source: 'cloud' };
-  }, []);
+  const uploadImage = useCallback(
+    async (file) => {
+      const { blob, dataUrl } = await compressImageFile(file, 1400, 0.82);
+      if (isCloudReady(cloudConfig) && String(cloudConfig.storageBucket || '').trim() && blob) {
+        try {
+          const publicUrl = await firebaseStorageRest.uploadBlob(blob, file.name, cloudConfig);
+          return { url: publicUrl, source: 'cloud' };
+        } catch (err) {
+          addToast(err.message || 'Cloud upload failed; saved locally for preview.', 'error');
+          return { url: dataUrl, source: 'local', error: err.message };
+        }
+      }
+      return { url: dataUrl, source: 'local' };
+    },
+    [cloudConfig, addToast]
+  );
 
   const saveBanner = useCallback(
     async (bannerKey, url, edits) => {
-      const current = banners[bannerKey] || DEFAULT_BANNERS[bannerKey] || { label: bannerKey };
+      const latestBanners = bannersRef.current;
+      const latestProducts = productsRef.current;
+      const current = latestBanners[bannerKey] || DEFAULT_BANNERS[bannerKey] || { label: bannerKey };
       const nextBanners = {
-        ...banners,
-        [bannerKey]: { ...current, url, edits: { ...DEFAULT_EDIT, ...(edits || {}) } },
+        ...latestBanners,
+        [bannerKey]: { ...current, url, edits: normalizeEdits(edits) },
       };
-      await persistState(products, nextBanners, 'Banner updated!');
+      await persistState(latestProducts, nextBanners, 'Banner updated!');
     },
-    [banners, products, persistState]
+    [persistState]
   );
 
   const upsertProduct = useCallback(
     async (productData) => {
-      const exists = products.some((p) => p.id === productData.id);
+      const latestProducts = productsRef.current;
+      const latestBanners = bannersRef.current;
+      const exists = latestProducts.some((p) => p.id === productData.id);
       const nextProducts = exists
-        ? products.map((p) => (p.id === productData.id ? productData : p))
-        : [productData, ...products];
-      await persistState(nextProducts, banners, exists ? 'Product updated!' : 'Product added!');
+        ? latestProducts.map((p) => (p.id === productData.id ? productData : p))
+        : [productData, ...latestProducts];
+      await persistState(nextProducts, latestBanners, exists ? 'Product updated!' : 'Product added!');
     },
-    [products, banners, persistState]
+    [persistState]
   );
 
   const deleteProduct = useCallback(
     async (productId) => {
-      const nextProducts = products.filter((p) => p.id !== productId);
-      await persistState(nextProducts, banners, 'Product removed.');
+      const latestProducts = productsRef.current;
+      const latestBanners = bannersRef.current;
+      const nextProducts = latestProducts.filter((p) => p.id !== productId);
+      await persistState(nextProducts, latestBanners, 'Product removed.');
     },
-    [products, banners, persistState]
+    [persistState]
   );
 
   const updateProductField = useCallback(
     async (productId, patch, toastText = 'Updated!') => {
-      const nextProducts = products.map((p) => (p.id === productId ? { ...p, ...patch } : p));
-      await persistState(nextProducts, banners, toastText);
+      const latestProducts = productsRef.current;
+      const latestBanners = bannersRef.current;
+      const nextProducts = latestProducts.map((p) => (p.id === productId ? { ...p, ...patch } : p));
+      await persistState(nextProducts, latestBanners, toastText);
     },
-    [products, banners, persistState]
+    [persistState]
   );
 
   const saveCloudConfig = useCallback((cfg) => {
@@ -1309,11 +1386,16 @@ const CatalogProvider = ({ children }) => {
       try {
         const remote = await firestoreRest.loadCatalog(cfg);
         if (remote && Array.isArray(remote.products) && remote.products.length > 0) {
-          setProducts(remote.products);
-          const mergedBanners = { ...DEFAULT_BANNERS, ...(remote.banners || {}) };
+          const normalized = normalizeProductEdits(remote.products);
+          const mergedBanners = normalizeBannerEdits(remote.banners || {});
+          productsRef.current = normalized;
+          bannersRef.current = mergedBanners;
+          setProducts(normalized);
           setBanners(mergedBanners);
-          await localStoreDb.set('catalog', remote.products);
+          await localStoreDb.set('catalog', normalized);
           await localStoreDb.set('banners', mergedBanners);
+          safeStorage.set(STORAGE_KEYS.FALLBACK_CATALOG, normalized);
+          safeStorage.set(STORAGE_KEYS.FALLBACK_BANNERS, mergedBanners);
           setCloudStatus('connected');
           return { ok: true, message: 'Connected — pulled live catalog from Firestore.' };
         }
@@ -1524,7 +1606,8 @@ const BrandLogo = ({ size = 'md', onClick = null }) => {
       onError={() => setImgFailed(true)}
       className="h-full w-full object-contain mix-blend-lighten select-none"
       style={{
-        objectPosition: `${(logoBanner.edits && logoBanner.edits.focalX) ?? 50}% ${(logoBanner.edits && logoBanner.edits.focalY) ?? 50}%`,
+        objectPosition: `${normalizeEdits(logoBanner.edits).focalX}% ${normalizeEdits(logoBanner.edits).focalY}%`,
+        transformOrigin: `${normalizeEdits(logoBanner.edits).focalX}% ${normalizeEdits(logoBanner.edits).focalY}%`,
         filter: buildCssFilter(logoBanner.edits),
         transform: buildImageTransform(logoBanner.edits),
       }}
@@ -1546,7 +1629,14 @@ const BrandLogo = ({ size = 'md', onClick = null }) => {
   return <div className={`${sizeClass} inline-flex items-center justify-center overflow-hidden`}>{content}</div>;
 };
 
-const SafeImage = ({ src, edits = DEFAULT_EDIT, alt = 'VNTG Menswear', className = '', fallbackTitle = 'VNTG™' }) => {
+const SafeImage = ({
+  src,
+  edits = DEFAULT_EDIT,
+  alt = 'VNTG Menswear',
+  className = '',
+  fallbackTitle = 'VNTG™',
+  disableTransition = false,
+}) => {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     setFailed(false);
@@ -1561,17 +1651,21 @@ const SafeImage = ({ src, edits = DEFAULT_EDIT, alt = 'VNTG Menswear', className
     );
   }
 
+  const e = normalizeEdits(edits);
+
   return (
     <img
       src={src}
       alt={alt}
-      loading="lazy"
+      loading={disableTransition ? 'eager' : 'lazy'}
+      draggable={false}
       onError={() => setFailed(true)}
-      className={`w-full h-full object-cover transition-transform duration-500 ${className}`}
+      className={`w-full h-full object-cover ${disableTransition ? '' : 'transition-transform duration-500'} ${className}`}
       style={{
-        objectPosition: `${(edits && edits.focalX) ?? 50}% ${(edits && edits.focalY) ?? 25}%`,
-        filter: buildCssFilter(edits),
-        transform: buildImageTransform(edits),
+        objectPosition: `${e.focalX}% ${e.focalY}%`,
+        transformOrigin: `${e.focalX}% ${e.focalY}%`,
+        filter: buildCssFilter(e),
+        transform: buildImageTransform(e),
       }}
     />
   );
@@ -2096,38 +2190,13 @@ const Footer = ({ navigate }) => {
 /* ============================================================================
    11. ALL 8 STOREFRONT PAGES
 ============================================================================ */
-const Lookbook = ({ navigate }) => {
-  const { visibleProducts, banners } = useCatalog();
-  const banner = (key) => banners[key] || DEFAULT_BANNERS[key];
-  const seen = new Set();
-  const photos = [
-    ...['lookbook.one', 'lookbook.two', 'lookbook.three'].map((key) => banner(key)),
-    ...COLLECTIONS.flatMap((col) => [
-      ...visibleProducts
-        .filter((p) => p.collection === col.id)
-        .flatMap((p) => (p.images || []).map((im) => ({ ...im, label: p.name, cat: col.id }))),
-      { ...banner(`collection.${col.id}`), cat: col.id },
-    ]),
-  ].filter((ph) => ph.url && !seen.has(ph.url) && seen.add(ph.url));
-
-  return (
-    <section id="lookbook" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20">
-      <SectionHeading eyebrow="Editorial Lookbook" title="Styled for Confidence" centered />
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {photos.map((ph) => (
-          <button key={ph.url} type="button" onClick={() => navigate('shop', ph.cat ? { category: ph.cat } : {})} className="aspect-[4/5] rounded-2xl overflow-hidden bg-[#121212]">
-            <SafeImage src={ph.url} edits={ph.edits} alt={ph.label} />
-          </button>
-        ))}
-      </div>
-    </section>
-  );
-};
-
 const HomePage = ({ navigate, onOpenCart }) => {
   const { visibleProducts, banners } = useCatalog();
   const hero = banners['hero.main'] || DEFAULT_BANNERS['hero.main'];
   const about = banners['about.editorial'] || DEFAULT_BANNERS['about.editorial'];
+  const lb1 = banners['lookbook.one'] || DEFAULT_BANNERS['lookbook.one'];
+  const lb2 = banners['lookbook.two'] || DEFAULT_BANNERS['lookbook.two'];
+  const lb3 = banners['lookbook.three'] || DEFAULT_BANNERS['lookbook.three'];
 
   const featured = useMemo(() => {
     const f = visibleProducts.filter((p) => p.featured);
@@ -2168,7 +2237,7 @@ const HomePage = ({ navigate, onOpenCart }) => {
               </button>
               <button
                 type="button"
-                onClick={() => document.getElementById('lookbook')?.scrollIntoView({ behavior: 'smooth' })}
+                onClick={() => navigate('collections')}
                 className="px-7 py-4 rounded-xl bg-[#0A0A0A]/60 border border-[#D4AF37]/70 text-[#FCF6BA] hover:bg-[#D4AF37]/15 text-xs sm:text-sm font-bold uppercase tracking-wider"
               >
                 Explore Lookbook
@@ -2261,7 +2330,30 @@ const HomePage = ({ navigate, onOpenCart }) => {
         </div>
       </section>
 
-      <Lookbook navigate={navigate} />
+      {/* Lookbook Strip */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20">
+        <SectionHeading eyebrow="Editorial Lookbook" title="Styled for Confidence" centered />
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          {[
+            { banner: lb1, title: 'Tailored Street', cat: 'jackets' },
+            { banner: lb2, title: 'Leather & Gold', cat: 'jackets' },
+            { banner: lb3, title: 'Legacy Timepieces', cat: 'wristwatches' },
+          ].map((item, idx) => (
+            <div
+              key={idx}
+              onClick={() => navigate('shop', { category: item.cat })}
+              className="group relative aspect-[4/5] rounded-2xl overflow-hidden bg-[#121212] cursor-pointer border border-[#E7E1D5] hover:border-[#D4AF37]"
+            >
+              <SafeImage src={item.banner.url} edits={item.banner.edits} alt={item.title} className="group-hover:scale-105" />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#0A0A0A]/85 via-transparent to-transparent" />
+              <div className="absolute inset-x-0 bottom-0 p-5">
+                <h3 className="vntg-serif text-xl font-semibold text-[#FAF8F4]">{item.title}</h3>
+                <p className="text-xs font-bold uppercase tracking-widest text-[#F0CF6E] mt-1">Shop The Look →</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* TikTok Banner */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-20">
@@ -2970,47 +3062,109 @@ const CheckoutPage = ({ navigate }) => {
 const PinModal = () => {
   const { pinModalOpen, setPinModalOpen, adminPin, setAdminUnlocked, setAdminOpen } = useCatalog();
   const [pin, setPin] = useState('');
+  const [showPin, setShowPin] = useState(false);
   const [err, setErr] = useState('');
+  const [attempts, setAttempts] = useState(0);
+  const [lockedUntil, setLockedUntil] = useState(0);
+  const [nowTick, setNowTick] = useState(Date.now());
+
+  useEffect(() => {
+    if (!lockedUntil || lockedUntil <= Date.now()) return undefined;
+    const id = window.setInterval(() => {
+      const t = Date.now();
+      setNowTick(t);
+      if (t >= lockedUntil) {
+        setLockedUntil(0);
+        setAttempts(0);
+        setErr('');
+      }
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [lockedUntil]);
+
+  const closeModal = () => {
+    setPinModalOpen(false);
+    setPin('');
+    setShowPin(false);
+    setErr('');
+  };
 
   if (!pinModalOpen) return null;
 
+  const remainingSec = lockedUntil > nowTick ? Math.ceil((lockedUntil - nowTick) / 1000) : 0;
+
   const submit = (e) => {
     e.preventDefault();
+    if (remainingSec > 0) return;
     if (pin.trim() === adminPin) {
       setAdminUnlocked(true);
       setPinModalOpen(false);
       setAdminOpen(true);
       setPin('');
+      setShowPin(false);
       setErr('');
+      setAttempts(0);
+      setLockedUntil(0);
     } else {
-      setErr('Incorrect PIN.');
+      const nextAttempts = attempts + 1;
+      setAttempts(nextAttempts);
+      setPin('');
+      if (nextAttempts >= 5) {
+        const until = Date.now() + 15000;
+        setLockedUntil(until);
+        setNowTick(Date.now());
+        setErr('Too many attempts. Try again in 15s.');
+      } else {
+        setErr(`Incorrect PIN (${5 - nextAttempts} attempt${5 - nextAttempts === 1 ? '' : 's'} left).`);
+      }
     }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="fixed inset-0 bg-black/80 backdrop-blur-sm" onClick={() => setPinModalOpen(false)} />
+      <div className="fixed inset-0 bg-black/80 backdrop-blur-sm" onClick={closeModal} />
       <div className="relative z-10 w-full max-w-sm bg-[#121212] border border-[#D4AF37]/50 rounded-2xl p-6 text-[#FAF8F4] space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-[#F0CF6E] font-bold">
-            <Lock className="w-5 h-5" /> VNTG™ Backdoor
+            <Lock className="w-5 h-5" /> VNTG™ Admin Access
           </div>
-          <button type="button" onClick={() => setPinModalOpen(false)}><X className="w-5 h-5" /></button>
+          <button type="button" onClick={closeModal} aria-label="Close"><X className="w-5 h-5" /></button>
         </div>
         <form onSubmit={submit} className="space-y-3">
-          <input
-            type="password"
-            autoFocus
-            value={pin}
-            onChange={(e) => { setPin(e.target.value); setErr(''); }}
-            placeholder="Enter Admin PIN"
-            className="w-full px-4 py-3 rounded-xl bg-[#0A0A0A] border border-white/15 text-sm focus:border-[#D4AF37] focus:outline-none"
-          />
-          {err && <p className="text-xs text-red-400">{err}</p>}
-          <button type="submit" className="w-full py-3 rounded-xl vntg-btn-gold text-xs font-bold uppercase flex items-center justify-center gap-2">
-            <Unlock className="w-4 h-4" /> Unlock Admin
+          <div className="relative">
+            <input
+              type={showPin ? 'text' : 'password'}
+              autoFocus
+              autoComplete="off"
+              disabled={remainingSec > 0}
+              value={pin}
+              onChange={(e) => { setPin(e.target.value); setErr(''); }}
+              placeholder="Enter Admin PIN"
+              className="w-full pl-4 pr-11 py-3 rounded-xl bg-[#0A0A0A] border border-white/15 text-sm focus:border-[#D4AF37] focus:outline-none disabled:opacity-50"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPin((v) => !v)}
+              aria-label={showPin ? 'Hide PIN' : 'Show PIN'}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#9A9386] hover:text-[#F0CF6E]"
+            >
+              {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
+          {err && (
+            <p className="text-xs text-red-400">
+              {remainingSec > 0 ? `Too many attempts. Try again in ${remainingSec}s.` : err}
+            </p>
+          )}
+          <button
+            type="submit"
+            disabled={remainingSec > 0}
+            className="w-full py-3 rounded-xl vntg-btn-gold text-xs font-bold uppercase flex items-center justify-center gap-2 disabled:opacity-50"
+          >
+            <Unlock className="w-4 h-4" /> {remainingSec > 0 ? `Locked (${remainingSec}s)` : 'Unlock Admin'}
           </button>
         </form>
+        <p className="text-[11px] text-[#9A9386] text-center">Authorized administrators only.</p>
       </div>
     </div>
   );
@@ -3021,19 +3175,91 @@ const PhotoEditorModal = () => {
   const { addToast } = useStore();
   const [url, setUrl] = useState('');
   const [edits, setEdits] = useState({ ...DEFAULT_EDIT });
+  const [editorTab, setEditorTab] = useState('focal'); // focal | adjust
+  const [previewAspect, setPreviewAspect] = useState('aspect-[4/5]');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [draggingFocal, setDraggingFocal] = useState(false);
   const fileRef = useRef(null);
+  const previewRef = useRef(null);
 
   useEffect(() => {
     if (editorTarget) {
       setUrl(editorTarget.url || '');
-      setEdits({ ...DEFAULT_EDIT, ...(editorTarget.edits || {}) });
+      setEdits(normalizeEdits(editorTarget.edits));
+      setEditorTab('focal');
+      setPreviewAspect(editorTarget.defaultAspect || 'aspect-[4/5]');
       setErrorMsg('');
     }
   }, [editorTarget]);
 
   if (!editorTarget) return null;
+
+  const updateFocalFromPointer = (clientX, clientY) => {
+    const el = previewRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const x = Math.round(clampNum(((clientX - rect.left) / rect.width) * 100, 0, 100, 50));
+    const y = Math.round(clampNum(((clientY - rect.top) / rect.height) * 100, 0, 100, 50));
+    setEdits((prev) => ({ ...prev, focalX: x, focalY: y }));
+  };
+
+  const handlePreviewPointerDown = (e) => {
+    e.preventDefault();
+    setDraggingFocal(true);
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+    updateFocalFromPointer(e.clientX, e.clientY);
+  };
+
+  const handlePreviewPointerMove = (e) => {
+    if (!draggingFocal) return;
+    updateFocalFromPointer(e.clientX, e.clientY);
+  };
+
+  const handlePreviewPointerUp = (e) => {
+    setDraggingFocal(false);
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+  };
+
+  const updateAdjustSlider = (key, rawValue) => {
+    const value = Number(rawValue);
+    setEdits((prev) => {
+      const next = { ...prev, [key]: value, preset: 'custom' };
+      // Prevent VNTG Noir (grayscale: 100) from making the Saturation slider appear broken
+      if (key === 'saturate' && value > 0 && prev.grayscale > 0) {
+        next.grayscale = 0;
+      }
+      return normalizeEdits(next);
+    });
+  };
+
+  const resetFraming = () => {
+    setEdits((prev) => ({
+      ...prev,
+      focalX: DEFAULT_EDIT.focalX,
+      focalY: DEFAULT_EDIT.focalY,
+      zoom: DEFAULT_EDIT.zoom,
+      rotate: DEFAULT_EDIT.rotate,
+      flipX: DEFAULT_EDIT.flipX,
+    }));
+  };
+
+  const resetAdjust = () => {
+    setEdits((prev) => ({
+      ...prev,
+      brightness: DEFAULT_EDIT.brightness,
+      contrast: DEFAULT_EDIT.contrast,
+      saturate: DEFAULT_EDIT.saturate,
+      sepia: DEFAULT_EDIT.sepia,
+      grayscale: DEFAULT_EDIT.grayscale,
+      preset: 'original',
+    }));
+  };
+
+  const resetAll = () => {
+    setEdits({ ...DEFAULT_EDIT });
+  };
 
   const handleFile = async (file) => {
     if (!file) return;
@@ -3042,7 +3268,7 @@ const PhotoEditorModal = () => {
     try {
       const res = await uploadImage(file);
       setUrl(res.url);
-      addToast(res.source === 'cloud' ? 'Uploaded to Cloudinary!' : 'Photo loaded locally.');
+      addToast(res.source === 'cloud' ? 'Uploaded to Firebase Storage!' : 'Photo loaded locally.');
     } catch (e) {
       setErrorMsg(e.message || 'Upload failed.');
     } finally {
@@ -3051,10 +3277,14 @@ const PhotoEditorModal = () => {
   };
 
   const handleSave = async () => {
+    if (!String(url || '').trim()) {
+      setErrorMsg('Upload a photo or paste a valid image URL before saving.');
+      return;
+    }
     setBusy(true);
+    setErrorMsg('');
     try {
-      if (!url) throw new Error('Upload a photo or paste a URL first.');
-      await editorTarget.onSave(url, edits);
+      await editorTarget.onSave(url.trim(), normalizeEdits(edits));
       setEditorTarget(null);
     } catch (e) {
       setErrorMsg(e.message || 'Save failed.');
@@ -3063,25 +3293,88 @@ const PhotoEditorModal = () => {
     }
   };
 
+  const aspectOptions = [
+    { id: 'aspect-[4/5]', label: '4:5 Card' },
+    { id: 'aspect-[4/3]', label: '4:3' },
+    { id: 'aspect-[16/10]', label: '16:10 Banner' },
+    { id: 'aspect-square', label: '1:1' },
+  ];
+
+  const focalSliders = [
+    { k: 'focalX', l: 'Horizontal Focus (X)', min: 0, max: 100, step: 1, fmt: (v) => `${Math.round(v)}%` },
+    { k: 'focalY', l: 'Vertical Focus (Y)', min: 0, max: 100, step: 1, fmt: (v) => `${Math.round(v)}%` },
+    { k: 'zoom', l: 'Zoom', min: 1, max: 2.5, step: 0.05, fmt: (v) => `${Number(v).toFixed(2)}×` },
+  ];
+
+  const adjustSliders = [
+    { k: 'brightness', l: 'Brightness', min: 50, max: 150, step: 1, fmt: (v) => `${Math.round(v)}%` },
+    { k: 'contrast', l: 'Contrast', min: 50, max: 160, step: 1, fmt: (v) => `${Math.round(v)}%` },
+    { k: 'saturate', l: 'Saturation', min: 0, max: 180, step: 1, fmt: (v) => `${Math.round(v)}%` },
+    { k: 'sepia', l: 'Warmth / Sepia', min: 0, max: 100, step: 1, fmt: (v) => `${Math.round(v)}%` },
+    { k: 'grayscale', l: 'Grayscale (B&W)', min: 0, max: 100, step: 1, fmt: (v) => `${Math.round(v)}%` },
+  ];
+
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
       <div className="fixed inset-0 bg-black/85 backdrop-blur-sm" onClick={() => setEditorTarget(null)} />
-      <div className="relative z-10 w-full max-w-4xl max-h-[90vh] bg-[#121212] border border-[#D4AF37]/50 rounded-2xl overflow-hidden flex flex-col text-[#FAF8F4]">
-        <div className="px-5 py-3.5 bg-[#0A0A0A] border-b border-white/15 flex items-center justify-between">
-          <h3 className="text-sm font-bold text-[#F0CF6E]">{editorTarget.title || 'Photo Editor'}</h3>
-          <button type="button" onClick={() => setEditorTarget(null)}><X className="w-5 h-5" /></button>
+      <div className="relative z-10 w-full max-w-4xl max-h-[92vh] bg-[#121212] border border-[#D4AF37]/50 rounded-2xl overflow-hidden flex flex-col text-[#FAF8F4]">
+        <div className="px-5 py-3.5 bg-[#0A0A0A] border-b border-white/15 flex items-center justify-between gap-3">
+          <h3 className="text-sm font-bold text-[#F0CF6E] truncate">{editorTarget.title || 'Photo Editor'}</h3>
+          <div className="flex items-center gap-3 shrink-0">
+            <button type="button" onClick={resetAll} className="text-[11px] font-semibold text-[#CFC9BC] hover:text-[#F0CF6E] underline">
+              Reset All
+            </button>
+            <button type="button" onClick={() => setEditorTarget(null)} aria-label="Close"><X className="w-5 h-5" /></button>
+          </div>
         </div>
+
         <div className="flex-1 overflow-y-auto grid md:grid-cols-12 gap-5 p-5">
           <div className="md:col-span-7 space-y-3">
-            <div className="aspect-[4/3] rounded-xl overflow-hidden bg-black border border-white/15">
-              <SafeImage src={url} edits={edits} alt="Preview" />
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[11px] text-[#9A9386]">Click or drag image to set focal point</span>
+              <div className="flex gap-1">
+                {aspectOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setPreviewAspect(opt.id)}
+                    className={`px-2 py-1 rounded-md text-[10px] font-bold border ${
+                      previewAspect === opt.id
+                        ? 'border-[#D4AF37] bg-[#D4AF37]/20 text-[#FCF6BA]'
+                        : 'border-white/15 bg-[#0A0A0A] text-[#9A9386]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
+
+            <div className="w-full flex items-center justify-center bg-black rounded-xl border border-white/15 p-2">
+              <div
+                ref={previewRef}
+                onPointerDown={handlePreviewPointerDown}
+                onPointerMove={handlePreviewPointerMove}
+                onPointerUp={handlePreviewPointerUp}
+                onPointerCancel={handlePreviewPointerUp}
+                className={`relative w-full max-h-[420px] ${previewAspect} rounded-lg overflow-hidden bg-black cursor-crosshair touch-none select-none`}
+              >
+                <SafeImage src={url} edits={edits} alt="Preview" disableTransition />
+                <div
+                  className="pointer-events-none absolute w-7 h-7 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#FCF6BA] shadow-[0_0_0_2px_rgba(0,0,0,0.65)] flex items-center justify-center"
+                  style={{ left: `${edits.focalX}%`, top: `${edits.focalY}%` }}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#D4AF37]" />
+                </div>
+              </div>
+            </div>
+
             <div className="flex gap-2">
               <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => { handleFile(e.target.files[0]); e.target.value = ''; }} />
-              <button type="button" disabled={busy} onClick={() => fileRef.current && fileRef.current.click()} className="px-4 py-2.5 rounded-xl vntg-btn-gold text-xs font-bold flex items-center gap-1.5">
+              <button type="button" disabled={busy} onClick={() => fileRef.current && fileRef.current.click()} className="px-4 py-2.5 rounded-xl vntg-btn-gold text-xs font-bold flex items-center gap-1.5 shrink-0">
                 <Upload className="w-3.5 h-3.5" /> {busy ? 'Uploading...' : 'Upload Photo'}
               </button>
-              <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Or paste https:// URL" className="flex-1 px-3 py-2 rounded-xl bg-[#0A0A0A] border border-white/15 text-xs" />
+              <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Or paste https:// URL" className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#0A0A0A] border border-white/15 text-xs focus:border-[#D4AF37] focus:outline-none" />
             </div>
             {errorMsg && (
               <div className="p-3 rounded-xl bg-red-950/70 border border-red-400 text-xs text-red-200 flex items-center gap-2">
@@ -3089,46 +3382,119 @@ const PhotoEditorModal = () => {
               </div>
             )}
           </div>
+
           <div className="md:col-span-5 space-y-4">
-            <div className="grid grid-cols-2 gap-2">
-              {FILTER_PRESETS.map((p) => (
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#0A0A0A] border border-white/15">
+              {[
+                { id: 'focal', label: 'Focal & Frame' },
+                { id: 'adjust', label: 'Adjust & Filter' },
+              ].map((t) => (
                 <button
-                  key={p.id}
+                  key={t.id}
                   type="button"
-                  onClick={() => setEdits((prev) => ({ ...prev, ...p.values, preset: p.id }))}
-                  className={`py-2 rounded-lg text-xs font-semibold border ${
-                    edits.preset === p.id ? 'border-[#D4AF37] bg-[#D4AF37]/20 text-[#FCF6BA]' : 'border-white/15 bg-[#0A0A0A]'
+                  onClick={() => setEditorTab(t.id)}
+                  className={`py-2 rounded-lg text-xs font-bold transition ${
+                    editorTab === t.id ? 'bg-[#D4AF37]/20 text-[#FCF6BA] border border-[#D4AF37]/50' : 'text-[#9A9386] border border-transparent'
                   }`}
                 >
-                  {p.label}
+                  {t.label}
                 </button>
               ))}
             </div>
-            <div className="flex gap-2">
-              <button type="button" onClick={() => setEdits((prev) => ({ ...prev, rotate: (prev.rotate + 90) % 360 }))} className="flex-1 py-2 rounded-lg bg-[#0A0A0A] border border-white/15 text-xs flex items-center justify-center gap-1">
-                <RotateCw className="w-3.5 h-3.5" /> Rotate
-              </button>
-              <button type="button" onClick={() => setEdits((prev) => ({ ...prev, flipX: !prev.flipX }))} className="flex-1 py-2 rounded-lg bg-[#0A0A0A] border border-white/15 text-xs flex items-center justify-center gap-1">
-                <FlipHorizontal className="w-3.5 h-3.5" /> Flip
-              </button>
-            </div>
-            {[
-              { k: 'zoom', l: 'Zoom', min: 1, max: 2, step: 0.05 },
-              { k: 'brightness', l: 'Brightness', min: 50, max: 150, step: 1 },
-              { k: 'contrast', l: 'Contrast', min: 50, max: 160, step: 1 },
-              { k: 'saturate', l: 'Saturation', min: 0, max: 180, step: 1 },
-            ].map((s) => (
-              <label key={s.k} className="block text-xs">
-                <span className="flex justify-between mb-1"><span>{s.l}</span><span className="text-[#F0CF6E]">{edits[s.k]}</span></span>
-                <input type="range" min={s.min} max={s.max} step={s.step} value={edits[s.k]} onChange={(e) => setEdits((prev) => ({ ...prev, [s.k]: Number(e.target.value) }))} className="w-full accent-[#D4AF37]" />
-              </label>
-            ))}
+
+            {editorTab === 'focal' && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#D4AF37]">Focal Point &amp; Zoom</span>
+                  <button type="button" onClick={resetFraming} className="text-[11px] text-[#CFC9BC] hover:text-[#F0CF6E] underline">
+                    Reset Focal
+                  </button>
+                </div>
+
+                {focalSliders.map((s) => (
+                  <label key={s.k} className="block text-xs">
+                    <span className="flex justify-between mb-1.5">
+                      <span>{s.l}</span>
+                      <span className="text-[#F0CF6E] font-semibold tabular-nums">{s.fmt(edits[s.k])}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={s.min}
+                      max={s.max}
+                      step={s.step}
+                      value={edits[s.k]}
+                      onChange={(e) => setEdits((prev) => normalizeEdits({ ...prev, [s.k]: Number(e.target.value) }))}
+                      className="w-full accent-[#D4AF37] cursor-pointer"
+                    />
+                  </label>
+                ))}
+
+                <div className="flex gap-2 pt-1">
+                  <button type="button" onClick={() => setEdits((prev) => ({ ...prev, rotate: (prev.rotate + 90) % 360 }))} className="flex-1 py-2.5 rounded-lg bg-[#0A0A0A] border border-white/15 hover:border-[#D4AF37]/50 text-xs flex items-center justify-center gap-1.5">
+                    <RotateCw className="w-3.5 h-3.5" /> Rotate ({edits.rotate}°)
+                  </button>
+                  <button type="button" onClick={() => setEdits((prev) => ({ ...prev, flipX: !prev.flipX }))} className={`flex-1 py-2.5 rounded-lg border text-xs flex items-center justify-center gap-1.5 ${edits.flipX ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#FCF6BA]' : 'bg-[#0A0A0A] border-white/15'}`}>
+                    <FlipHorizontal className="w-3.5 h-3.5" /> Flip H
+                  </button>
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#0A0A0A] border border-white/10 text-[11px] text-[#9A9386] space-y-1">
+                  <p className="text-[#CFC9BC] font-semibold">Quick Tip</p>
+                  <p>Switch between <strong className="text-[#F0CF6E]">4:5 Card</strong> and <strong className="text-[#F0CF6E]">16:10 Banner</strong> above to verify framing. On tall or wide photos, one axis pans visibly only when cropped or zoomed above 1.00×.</p>
+                </div>
+              </div>
+            )}
+
+            {editorTab === 'adjust' && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#D4AF37]">Presets &amp; Tone</span>
+                  <button type="button" onClick={resetAdjust} className="text-[11px] text-[#CFC9BC] hover:text-[#F0CF6E] underline">
+                    Reset Adjust
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {FILTER_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setEdits((prev) => normalizeEdits({ ...prev, ...p.values, preset: p.id }))}
+                      className={`py-2 rounded-lg text-xs font-semibold border ${
+                        edits.preset === p.id ? 'border-[#D4AF37] bg-[#D4AF37]/20 text-[#FCF6BA]' : 'border-white/15 bg-[#0A0A0A]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                {adjustSliders.map((s) => (
+                  <label key={s.k} className="block text-xs">
+                    <span className="flex justify-between mb-1.5">
+                      <span>{s.l}</span>
+                      <span className="text-[#F0CF6E] font-semibold tabular-nums">{s.fmt(edits[s.k])}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={s.min}
+                      max={s.max}
+                      step={s.step}
+                      value={edits[s.k]}
+                      onChange={(e) => updateAdjustSlider(s.k, e.target.value)}
+                      className="w-full accent-[#D4AF37] cursor-pointer"
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
           </div>
         </div>
+
         <div className="px-5 py-3.5 bg-[#0A0A0A] border-t border-white/15 flex justify-end gap-2">
           <button type="button" onClick={() => setEditorTarget(null)} className="px-4 py-2 text-xs text-[#CFC9BC]">Cancel</button>
           <button type="button" disabled={busy} onClick={handleSave} className="px-6 py-2.5 rounded-xl vntg-btn-gold text-xs font-bold uppercase">
-            Save Photo
+            {busy ? 'Saving...' : 'Save Photo'}
           </button>
         </div>
       </div>
@@ -3276,8 +3642,10 @@ const AdminPortalDrawer = () => {
                               title: `Edit Photo — ${p.name}`,
                               url: cover.url,
                               edits: cover.edits,
+                              defaultAspect: 'aspect-[4/5]',
                               onSave: async (nextUrl, nextEdits) => {
-                                const nextImgs = [mkImg(nextUrl, nextEdits), ...p.images.slice(1)];
+                                const existing = Array.isArray(p.images) ? p.images : [];
+                                const nextImgs = [mkImg(nextUrl, nextEdits), ...existing.slice(1)];
                                 await updateProductField(p.id, { images: nextImgs }, 'Product photo updated!');
                               },
                             })
@@ -3286,7 +3654,7 @@ const AdminPortalDrawer = () => {
                         >
                           <Edit2 className="w-3.5 h-3.5" /> Photo
                         </button>
-                        <button type="button" onClick={() => window.confirm(`Delete ${p.name}?`) && deleteProduct(p.id)} className="p-2 rounded-lg border border-red-500/30 text-red-400">
+                        <button type="button" onClick={() => deleteProduct(p.id)} className="p-2 rounded-lg border border-red-500/30 text-red-400">
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
@@ -3315,6 +3683,7 @@ const AdminPortalDrawer = () => {
                             title: b.label,
                             url: b.url,
                             edits: b.edits,
+                            defaultAspect: key === 'brand.logo' ? 'aspect-square' : 'aspect-[16/10]',
                             onSave: (nextUrl, nextEdits) => saveBanner(key, nextUrl, nextEdits),
                           })
                         }
@@ -3380,7 +3749,7 @@ const AdminPortalDrawer = () => {
                 </div>
               </div>
 
-              <button type="button" onClick={() => window.confirm('Reset the whole catalog?') && resetDemoCatalog()} className="px-4 py-2.5 rounded-xl border border-red-500/40 text-red-300 text-xs font-bold">
+              <button type="button" onClick={resetDemoCatalog} className="px-4 py-2.5 rounded-xl border border-red-500/40 text-red-300 text-xs font-bold">
                 Reset Demo Catalog
               </button>
             </div>
